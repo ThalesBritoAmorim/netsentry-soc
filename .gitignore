@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Gerados / temporarios
+__pycache__/
+*.pyc
+.aistudio/

@@ -115,19 +115,13 @@ echo -e "  -> Usuário '${TARGET_USER}' adicionado ao grupo docker."
 systemctl enable docker >/dev/null 2>&1 || true
 systemctl start docker >/dev/null 2>&1 || true
 
-# Configura permissões máximas de leitura e escrita no socket do Docker
+# Socket do Docker: mantem o padrao seguro (root:docker, 660). O acesso vem do grupo docker acima.
+# (Antes: chmod 666, que deixava qualquer usuario local virar root via Docker.)
+rm -f /etc/systemd/system/docker.service.d/override.conf 2>/dev/null || true
 if [ -S /var/run/docker.sock ]; then
-    chmod 666 /var/run/docker.sock
     chown root:docker /var/run/docker.sock
-    echo -e "  -> Socket /var/run/docker.sock configurado com permissão 666 (Leitura/Escrita total)."
+    chmod 660 /var/run/docker.sock
 fi
-
-# Garante persistência das permissões do socket após reinicialização do Docker
-mkdir -p /etc/systemd/system/docker.service.d/
-cat << 'EOF' > /etc/systemd/system/docker.service.d/override.conf
-[Service]
-ExecStartPost=/bin/chmod 666 /var/run/docker.sock
-EOF
 systemctl daemon-reload >/dev/null 2>&1 || true
 
 echo -e "${GREEN}[OK] Docker daemon operacional e socket liberado para Portainer.${NC}"
@@ -275,15 +269,13 @@ echo -e "\n${BLUE}${BOLD}[Etapa 7/8]${NC} Liberando portas do NetSentry no firew
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow 3000/tcp comment "NetSentry Web UI" >/dev/null 2>&1 || true
-    ufw allow 8080/tcp comment "NetSentry REST API" >/dev/null 2>&1 || true
-    ufw allow 5432/tcp comment "NetSentry PostgreSQL" >/dev/null 2>&1 || true
     ufw allow 9000/tcp comment "Portainer HTTP" >/dev/null 2>&1 || true
     ufw allow 9443/tcp comment "Portainer HTTPS" >/dev/null 2>&1 || true
 fi
 
 # Regras diretas no iptables para garantir passagem imediata
-iptables -I INPUT -p tcp -m multiport --dports 3000,8080,5432,9000,9443 -j ACCEPT 2>/dev/null || true
-echo -e "${GREEN}[OK] Portas 3000, 8080, 5432, 9000 e 9443 liberadas no firewall.${NC}"
+iptables -I INPUT -p tcp -m multiport --dports 3000,9000,9443 -j ACCEPT 2>/dev/null || true
+echo -e "${GREEN}[OK] Portas 3000, 9000 e 9443 liberadas no firewall (8080 e 5432 ficam internas).${NC}"
 
 # ------------------------------------------------------------------------------
 # 9. Otimização de Memória e Swap para Compilação Docker (Evita OOM / Exit Code 1)
@@ -323,12 +315,12 @@ echo "   ✅ TODAS AS PERMISSÕES FORAM APLICADAS COM SUCESSO NO KALI LINUX!"
 echo "=============================================================================="
 echo -e "${NC}"
 echo -e "1. ${BOLD}Docker Daemon:${NC}       Ativo e usuário '${TARGET_USER}' no grupo 'docker'."
-echo -e "2. ${BOLD}Socket Docker:${NC}       /var/run/docker.sock liberado com permissão 666."
+echo -e "2. ${BOLD}Socket Docker:${NC}       /var/run/docker.sock restrito ao grupo docker (660)."
 echo -e "3. ${BOLD}Portainer CE:${NC}        Ativo em https://localhost:9443 ou http://localhost:9000"
 echo -e "4. ${BOLD}Ferramentas Kali:${NC}    Nmap, Tcpdump, Iptables e Python com permissões totais."
 echo -e "5. ${BOLD}Sudoers:${NC}             Execução remota via painel web configurada sem senha."
 echo -e "6. ${BOLD}Modo Promíscuo:${NC}      Ativado na interface '${IFACE}' para captura Scapy."
-echo -e "7. ${BOLD}Portas Liberadas:${NC}    3000 (Web), 8080 (Agente Kali), 5432 (Postgres), 9443 (Portainer)."
+echo -e "7. ${BOLD}Portas Liberadas:${NC}    3000 (Web), 9443 (Portainer). 8080 e 5432 so locais."
 echo "=============================================================================="
 echo -e "\n${CYAN}${BOLD}Como subir ou reiniciar o NetSentry SOC agora:${NC}"
 echo -e "  ${BOLD}docker compose down && docker compose up -d --build${NC}"

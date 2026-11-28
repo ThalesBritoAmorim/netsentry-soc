@@ -12,12 +12,13 @@ services:
     environment:
       POSTGRES_DB: netsentry_db
       POSTGRES_USER: netsentry_admin
-      POSTGRES_PASSWORD: SecOps_Kali_2026!Strong
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo .env}
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      # So no loopback: o daemon (network_mode host) alcanca, a rede externa nao
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U netsentry_admin -d netsentry_db"]
       interval: 10s
@@ -47,8 +48,12 @@ services:
       - DB_PORT=5432
       - DB_NAME=netsentry_db
       - DB_USER=netsentry_admin
-      - DB_PASSWORD=SecOps_Kali_2026!Strong
+      - DB_PASSWORD=${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo .env}
       - AUTONOMOUS_MITIGATION=true
+      # API so em 127.0.0.1: apenas o Nginx local (web-ui) fala com o daemon
+      - API_BIND=${API_BIND:-127.0.0.1}
+      - NETSENTRY_API_TOKEN=${NETSENTRY_API_TOKEN:?Defina NETSENTRY_API_TOKEN no arquivo .env}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
     entrypoint:
       - /bin/bash
       - -c
@@ -71,6 +76,10 @@ services:
     container_name: netsentry-web
     restart: unless-stopped
     network_mode: host
+    environment:
+      - NETSENTRY_UI_USER=${NETSENTRY_UI_USER:-admin}
+      - NETSENTRY_UI_PASSWORD=${NETSENTRY_UI_PASSWORD:?Defina NETSENTRY_UI_PASSWORD no arquivo .env}
+      - NETSENTRY_API_TOKEN=${NETSENTRY_API_TOKEN:?Defina NETSENTRY_API_TOKEN no arquivo .env}
     ports:
       - "3000:3000"
     depends_on:

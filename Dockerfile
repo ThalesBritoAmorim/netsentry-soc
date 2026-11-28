@@ -12,7 +12,7 @@ ENV NODE_OPTIONS="--max-old-space-size=2048"
 
 # Copia dependências e instala (garante react-is exigido pelo Recharts)
 COPY package*.json ./
-RUN npm install react-is --save --legacy-peer-deps && npm install --legacy-peer-deps
+RUN npm ci --legacy-peer-deps
 
 # Copia código-fonte e compila para produção (dist/)
 COPY . .
@@ -28,8 +28,13 @@ RUN rm -rf ./*
 # Copia o bundle compilado da etapa anterior
 COPY --from=builder /app/dist .
 
-# Copia configuração do Nginx com proxy reverso na porta 8080
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+# openssl gera o hash da senha do painel no boot (login HTTP Basic)
+RUN apk add --no-cache openssl && rm -f /etc/nginx/conf.d/default.conf
+
+# Configuração do Nginx como template: o token interno do daemon é injetado no boot
+COPY nginx.conf /etc/nginx/templates/default.conf.template
+COPY docker/40-netsentry-auth.sh /docker-entrypoint.d/40-netsentry-auth.sh
+RUN chmod +x /docker-entrypoint.d/40-netsentry-auth.sh
 
 EXPOSE 3000
 

@@ -91,18 +91,15 @@ usermod -aG docker "$TARGET_USER"
 systemctl enable docker >/dev/null 2>&1 || true
 systemctl start docker >/dev/null 2>&1 || true
 
+# Socket do Docker: padrao seguro (root:docker, 660). O acesso vem do grupo docker.
+# (Antes: chmod 666, que deixava qualquer usuario local virar root via Docker.)
+rm -f /etc/systemd/system/docker.service.d/override.conf 2>/dev/null || true
 if [ -S /var/run/docker.sock ]; then
-    chmod 666 /var/run/docker.sock
     chown root:docker /var/run/docker.sock
+    chmod 660 /var/run/docker.sock
 fi
-
-mkdir -p /etc/systemd/system/docker.service.d/
-cat << 'EOF' > /etc/systemd/system/docker.service.d/override.conf
-[Service]
-ExecStartPost=/bin/chmod 666 /var/run/docker.sock
-EOF
 systemctl daemon-reload >/dev/null 2>&1 || true
-echo -e "${GREEN}[OK] Docker daemon operacional e socket liberado (chmod 666).${NC}"
+echo -e "${GREEN}[OK] Docker daemon operacional (socket restrito ao grupo docker).${NC}"
 
 echo -e "\n${BLUE}${BOLD}[Etapa 3/8]${NC} Verificando Portainer CE..."
 if docker ps -a --format '{{.Names}}' | grep -Eq "^portainer$"; then
@@ -189,15 +186,13 @@ EOF
 chmod 0440 /etc/sudoers.d/netsentry
 echo -e "${GREEN}[OK] Capabilities e Sudoers configurados sem senha.${NC}"
 
-echo -e "\n${BLUE}${BOLD}[Etapa 7/8]${NC} Liberando portas 3000, 8080, 5432, 9000, 9443 no firewall..."
+echo -e "\n${BLUE}${BOLD}[Etapa 7/8]${NC} Liberando portas 3000, 9000, 9443 no firewall (8080 e 5432 ficam internas)..."
 if command -v ufw >/dev/null 2>&1; then
     ufw allow 3000/tcp >/dev/null 2>&1 || true
-    ufw allow 8080/tcp >/dev/null 2>&1 || true
-    ufw allow 5432/tcp >/dev/null 2>&1 || true
     ufw allow 9000/tcp >/dev/null 2>&1 || true
     ufw allow 9443/tcp >/dev/null 2>&1 || true
 fi
-iptables -I INPUT -p tcp -m multiport --dports 3000,8080,5432,9000,9443 -j ACCEPT 2>/dev/null || true
+iptables -I INPUT -p tcp -m multiport --dports 3000,9000,9443 -j ACCEPT 2>/dev/null || true
 echo -e "${GREEN}[OK] Portas liberadas.${NC}"
 
 echo -e "\n${BLUE}${BOLD}[Etapa 8/8]${NC} Verificando Swap e Memória..."
