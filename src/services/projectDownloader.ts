@@ -30,7 +30,7 @@ services:
     environment:
       POSTGRES_DB: netsentry_db
       POSTGRES_USER: netsentry_admin
-      POSTGRES_PASSWORD: SecOps_Kali_2026!Strong
+      POSTGRES_PASSWORD: \${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -64,7 +64,7 @@ services:
       - DB_PORT=5432
       - DB_NAME=netsentry_db
       - DB_USER=netsentry_admin
-      - DB_PASSWORD=SecOps_Kali_2026!Strong
+      - DB_PASSWORD=\${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
       - AUTONOMOUS_MITIGATION=true
     entrypoint:
       - /bin/bash
