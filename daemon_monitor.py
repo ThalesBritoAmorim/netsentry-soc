@@ -4,7 +4,8 @@
 # PostgreSQL 16 + Sniffer Scapy + Agente Executor Kali + Auto-Deteccao de Interface
 # ==============================================================================
 import os, sys, time, subprocess, logging, json, threading, socket, re
-import urllib.request, urllib.parse, ssl, datetime
+import urllib.request, urllib.parse, urllib.error, ssl, datetime
+import ipaddress, shlex, hmac
 from collections import defaultdict, deque
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import psycopg2
@@ -86,9 +87,170 @@ DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "netsentry_db")
 DB_USER = os.getenv("DB_USER", "netsentry_admin")
-DB_PASS = os.getenv("DB_PASSWORD", "SecOps_Kali_2026!Strong")
+DB_PASS = os.getenv("DB_PASSWORD", "")
 API_PORT = int(os.getenv("API_PORT", "8080"))
 AUTO_MITIGATE = os.getenv("AUTONOMOUS_MITIGATION", "true").lower() == "true"
+
+# ------------------------------------------------------------------------------
+# Seguranca da API (auditoria AppSec)
+# ------------------------------------------------------------------------------
+# Endereco de escuta da API. Padrao 127.0.0.1: so o Nginx local (web-ui) alcanca o daemon.
+# Use 0.0.0.0 apenas se precisar falar com o daemon direto pela rede (o token continua obrigatorio).
+API_BIND = os.getenv("API_BIND", "127.0.0.1")
+# Token compartilhado entre Nginx/server.ts e o daemon. Sem ele a API recusa tudo (fail-closed).
+API_TOKEN = os.getenv("NETSENTRY_API_TOKEN", "").strip()
+# Origens extras autorizadas a chamar a API pelo navegador (separadas por virgula).
+# A propria origem servida pelo Nginx ja e aceita automaticamente.
+ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()}
+MAX_BODY_BYTES = int(os.getenv("API_MAX_BODY_BYTES", str(64 * 1024)))
+MAX_COMMAND_LEN = 4096
+# Tempo de vida (minutos) das regras DROP aplicadas automaticamente. 0 = permanente (comportamento original).
+BLOCK_TTL_MINUTES = int(os.getenv("BLOCK_TTL_MINUTES", "0") or 0)
+# Permite que o Web Scanner acesse loopback/link-local (ex.: 169.254.169.254). Desligado por padrao.
+WEB_SCAN_ALLOW_LOCAL = os.getenv("WEB_SCAN_ALLOW_LOCAL", "false").lower() == "true"
+
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+HOST_NS = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
+SHELL_META_RE = re.compile(r"[;|&$`<>(){}\\\n\r]")
+
+
+def is_valid_ip(value):
+    try:
+        ipaddress.ip_address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def is_valid_mac(value):
+    return bool(value) and bool(MAC_RE.match(str(value).strip().lower()))
+
+
+def run_args(args, timeout=30):
+    """Executa um comando sem shell (lista de argumentos), evitando injecao."""
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def iptables_delete_all(chain, spec):
+    """Remove todas as copias de uma regra, no namespace atual e no do host."""
+    for prefix in ([], HOST_NS):
+        for _ in range(100):
+            try:
+                r = run_args(prefix + ["iptables", "-D", chain] + spec, timeout=10)
+            except Exception:
+                break
+            if r.returncode != 0:
+                break
+
+
+_block_expiry = []  # (expira_em, chain, spec)
+_block_lock = threading.Lock()
+
+
+def ensure_drop_rule(chain, spec, insert=False):
+    """Aplica a regra so se ela ainda nao existir (evita regras duplicadas). Retorna True se aplicou."""
+    try:
+        if run_args(["iptables", "-C", chain] + spec, timeout=10).returncode == 0:
+            return False
+        run_args(["iptables", "-I" if insert else "-A", chain] + spec, timeout=10)
+    except Exception as e:
+        logging.error(f"Falha ao aplicar regra iptables: {e}")
+        return False
+    if BLOCK_TTL_MINUTES > 0:
+        with _block_lock:
+            _block_expiry.append((time.time() + BLOCK_TTL_MINUTES * 60, chain, list(spec)))
+    return True
+
+
+def block_expiry_worker():
+    """Remove regras automaticas vencidas quando BLOCK_TTL_MINUTES > 0."""
+    while True:
+        time.sleep(30)
+        now = time.time()
+        with _block_lock:
+            due = [b for b in _block_expiry if b[0] <= now]
+            _block_expiry[:] = [b for b in _block_expiry if b[0] > now]
+        for _, chain, spec in due:
+            logging.info(f"TTL expirado, removendo regra: iptables -D {chain} {' '.join(spec)}")
+            iptables_delete_all(chain, spec)
+
+
+_last_alerts = {}
+_ALERT_COOLDOWN_S = 60
+
+
+def should_alert(key):
+    """Evita inundar o banco com o mesmo alerta a cada pacote (1 por chave por minuto)."""
+    now = time.time()
+    last = _last_alerts.get(key)
+    if last and now - last < _ALERT_COOLDOWN_S:
+        return False
+    _last_alerts[key] = now
+    if len(_last_alerts) > 4096:
+        for k, t in list(_last_alerts.items()):
+            if now - t >= _ALERT_COOLDOWN_S:
+                _last_alerts.pop(k, None)
+    return True
+
+
+def parse_mitigation_command(cmd):
+    """Valida comandos de mitigacao. Aceita apenas iptables/ip6tables/ip route,
+    opcionalmente com 'sudo' e encadeados por '&&'. Retorna lista de argv ou None."""
+    if not cmd or len(cmd) > MAX_COMMAND_LEN:
+        return None
+    steps = []
+    for segment in cmd.split("&&"):
+        segment = segment.strip()
+        if segment.startswith("sudo "):
+            segment = segment[5:].strip()
+        if not segment or SHELL_META_RE.search(segment):
+            return None
+        try:
+            argv = shlex.split(segment)
+        except ValueError:
+            return None
+        if not argv:
+            return None
+        if argv[0] in ("iptables", "ip6tables") or argv[:2] == ["ip", "route"]:
+            steps.append(argv)
+        else:
+            return None
+    return steps or None
+
+
+def is_blocked_scan_host(hostname):
+    """Bloqueia SSRF para loopback, link-local (metadados da nuvem), multicast e enderecos reservados.
+    Redes privadas da LAN continuam permitidas, pois auditar a rede local e funcao do produto."""
+    if WEB_SCAN_ALLOW_LOCAL:
+        return False
+    if not hostname:
+        return True
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except Exception:
+        return False  # nao resolve: a requisicao vai falhar sozinha
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            continue
+        if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+            return True
+    return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if is_blocked_scan_host(urllib.parse.urlparse(newurl).hostname):
+            raise urllib.error.URLError("Redirecionamento bloqueado para endereco interno")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def safe_urlopen(req, timeout, is_https):
+    handlers = [_SafeRedirectHandler()]
+    if is_https:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
 
 def detect_active_interface():
     """Identifica dinamicamente a interface real de rede do Kali Linux (via rota default ou IP ativo)"""
@@ -219,8 +381,12 @@ def resolve_device_identity(ip, mac, suggested_name=None):
 
 conn = None
 # Auto-identificacao e Protecao contra Auto-Bloqueio (Self-Protection & Gateway Protection)
-PROTECTED_IPS = {"127.0.0.1", "localhost", "0.0.0.0", "192.168.0.156", "192.168.0.1"}
-PROTECTED_MACS = {"a8:5e:45:1e:39:dd", "08:00:27:e9:6e:96"}
+# Valores padrao mantidos; em outra rede, ajuste via PROTECTED_IPS / PROTECTED_MACS (separados por virgula).
+# IPs/MACs locais e o gateway real continuam sendo detectados automaticamente em refresh_local_identities().
+PROTECTED_IPS = {"127.0.0.1", "localhost", "0.0.0.0"} | {
+    x.strip() for x in os.getenv("PROTECTED_IPS", "192.168.0.156,192.168.0.1").split(",") if x.strip()}
+PROTECTED_MACS = {
+    x.strip().lower() for x in os.getenv("PROTECTED_MACS", "a8:5e:45:1e:39:dd,08:00:27:e9:6e:96").split(",") if x.strip()}
 LOCAL_HOST_IPS = set(PROTECTED_IPS)
 LOCAL_HOST_MACS = set(PROTECTED_MACS)
 GATEWAY_IP = "192.168.0.1"
@@ -281,34 +447,17 @@ def refresh_local_identities():
 
 def purge_all_drop_rules():
     logging.info("🧹 NetSentry Self-Protection: Purgando TODAS as regras repetidas de DROP para host e gateway...")
-    # Loop contínuo para deletar TODAS as instâncias repetidas no kernel
     for hip in list(PROTECTED_IPS):
-        if hip and hip != "0.0.0.0":
+        if hip and hip != "0.0.0.0" and is_valid_ip(hip):
             for chain in ("INPUT", "FORWARD"):
-                for pattern in (f"-s {hip} -p tcp --syn -j DROP", f"-s {hip} -j DROP", f"-d {hip} -j DROP"):
-                    while True:
-                        res = subprocess.run(f"iptables -D {chain} {pattern} 2>/dev/null", shell=True)
-                        if res.returncode != 0:
-                            break
-                        try:
-                            subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- iptables -D {chain} {pattern} 2>/dev/null", shell=True)
-                        except Exception:
-                            pass
+                for spec in (["-s", hip, "-p", "tcp", "--syn", "-j", "DROP"], ["-s", hip, "-j", "DROP"], ["-d", hip, "-j", "DROP"]):
+                    iptables_delete_all(chain, spec)
 
-    for hmac in list(PROTECTED_MACS):
-        if hmac and len(hmac) == 17:
+    for host_mac in list(PROTECTED_MACS):
+        if is_valid_mac(host_mac):
             for chain in ("INPUT", "FORWARD"):
-                while True:
-                    res = subprocess.run(f"iptables -D {chain} -m mac --mac-source {hmac} -j DROP 2>/dev/null", shell=True)
-                    if res.returncode != 0:
-                        break
-                    try:
-                        subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- iptables -D {chain} -m mac --mac-source {hmac} -j DROP 2>/dev/null", shell=True)
-                    except Exception:
-                        pass
+                iptables_delete_all(chain, ["-m", "mac", "--mac-source", host_mac, "-j", "DROP"])
 
-refresh_local_identities()
-purge_all_drop_rules()
 
 def init_db():
     global conn
@@ -375,7 +524,6 @@ def init_db():
         except Exception:
             time.sleep(2)
 
-threading.Thread(target=init_db, daemon=True).start()
 
 # Estruturas de monitoramento e contadores
 arp_cache = {}
@@ -401,8 +549,14 @@ def pps_monitor():
         metrics["bytes_last_sec"] = bps_counter[0]
         pps_counter[0] = 0
         bps_counter[0] = 0
+        # Limpeza periodica: IPs sem SYN recente saem do rastreador (evita crescimento sem limite de memoria)
+        if int(time.time()) % 30 == 0:
+            cutoff = time.time() - 3.0
+            for ip in list(syn_tracker.keys()):
+                q = syn_tracker.get(ip)
+                if not q or q[-1][0] < cutoff:
+                    syn_tracker.pop(ip, None)
 
-threading.Thread(target=pps_monitor, daemon=True).start()
 
 def parse_arp_table():
     devices = []
@@ -462,22 +616,38 @@ def process_packet(pkt):
         info = f"ARP Who has {dst_ip}? Tell {src_ip}"
 
         # ANTI-AUTO-BLOQUEIO & PROTECAO DE GATEWAY/ROTEADOR
-        is_protected = (
-            src_ip in PROTECTED_IPS or 
-            src_mac.lower() in PROTECTED_MACS or 
-            src_ip == GATEWAY_IP or 
-            src_mac.lower() == GATEWAY_MAC or
+        mac_is_protected = src_mac.lower() in PROTECTED_MACS or src_mac.lower() == GATEWAY_MAC
+        ip_is_protected = (
+            src_ip in PROTECTED_IPS or
+            src_ip == GATEWAY_IP or
             src_ip.endswith('.1')
         )
-        if is_protected:
+        conflict = src_ip in arp_cache and arp_cache[src_ip] != src_mac
+        if mac_is_protected:
             pass
-        elif src_ip in arp_cache and arp_cache[src_ip] != src_mac:
+        elif ip_is_protected and conflict:
+            # MAC desconhecido alegando ser o gateway/host protegido: e o ARP spoofing mais comum.
+            # Antes era ignorado. Agora gera alerta critico, sem bloqueio automatico (evita derrubar a rede
+            # por falso positivo, ex.: roteador com VRRP). O comando sugerido fica disponivel no playbook.
+            if is_valid_mac(src_mac) and should_alert(("arp-protected", src_ip, src_mac)):
+                logging.warning(f"🚨 ALERTA REAL: MAC {src_mac} alegando IP protegido/gateway {src_ip}!")
+                cmd = f"iptables -I INPUT -m mac --mac-source {src_mac} -j DROP"
+                if conn:
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute("""
+                                INSERT INTO threat_alerts (title, category, severity, source_ip, source_mac, details, mitigation_command, applied)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """, ("ARP Spoofing do Gateway/Host Protegido", "arp_poisoning", "critical", src_ip, src_mac, f"MAC {src_mac} alegando o IP protegido {src_ip} (MAC conhecido: {arp_cache.get(src_ip)})", cmd, False))
+                    except Exception:
+                        pass
+        elif conflict and is_valid_mac(src_mac) and should_alert(("arp", src_ip, src_mac)):
             if src_mac.lower() not in PROTECTED_MACS:
                 logging.warning(f"🚨 ALERTA REAL: Conflito ARP / Spoofing de {src_mac} alegando {src_ip}!")
                 cmd = f"iptables -I INPUT -m mac --mac-source {src_mac} -j DROP"
                 applied = False
                 if AUTO_MITIGATE:
-                    subprocess.run(cmd, shell=True)
+                    ensure_drop_rule("INPUT", ["-m", "mac", "--mac-source", src_mac, "-j", "DROP"], insert=True)
                     applied = True
                     metrics["threats_neutralized"] += 1
                 if conn:
@@ -490,7 +660,8 @@ def process_packet(pkt):
                     except Exception:
                         pass
 
-        arp_cache[src_ip] = src_mac
+        if not (ip_is_protected and conflict and not mac_is_protected):
+            arp_cache[src_ip] = src_mac
 
         # Identifica e cadastra dispositivo
         try:
@@ -530,12 +701,12 @@ def process_packet(pkt):
                     q = syn_tracker[src_ip]
                     q.append((now, tcp.dport))
                     while q and now - q[0][0] > 3.0: q.popleft()
-                    if len(set(p for _, p in q)) > 15:
+                    if len(set(p for _, p in q)) > 15 and is_valid_ip(src_ip):
                         logging.warning(f"🚨 ALERTA REAL: Varredura de Portas SYN de {src_ip}!")
                         cmd = f"iptables -A INPUT -s {src_ip} -p tcp --syn -j DROP"
                         applied = False
                         if AUTO_MITIGATE:
-                            subprocess.run(cmd, shell=True)
+                            ensure_drop_rule("INPUT", ["-s", src_ip, "-p", "tcp", "--syn", "-j", "DROP"])
                             applied = True
                             metrics["threats_neutralized"] += 1
                         if conn:
@@ -543,7 +714,7 @@ def process_packet(pkt):
                                 with conn.cursor() as cur:
                                     cur.execute("""
                                         INSERT INTO threat_alerts (title, category, severity, source_ip, details, mitigation_command, applied)
-                                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                                     """, ("Varredura SYN Nmap Detectada", "port_scan", "high", src_ip, "Mais de 15 portas distintas escaneadas", cmd, applied))
                             except Exception:
                                 pass
@@ -612,7 +783,7 @@ def run_web_scan_py(target_url, severity_filter='all', scan_profile='full'):
             headers={'User-Agent': 'NetSentry-WebAudit/2.4 (Security Vulnerability Assessment; +https://netsentry.local)'}
         )
         ctx = ssl._create_unverified_context() if is_https else None
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+        with safe_urlopen(req, 5, is_https) as resp:
             for k, v in resp.headers.items():
                 headers_inspected[k.lower()] = v
     except urllib.error.HTTPError as e:
@@ -691,7 +862,7 @@ def run_web_scan_py(target_url, severity_filter='all', scan_profile='full'):
         try:
             p_req = urllib.request.Request(f"{origin}{probe}", headers={'User-Agent': 'NetSentry-Check'})
             ctx = ssl._create_unverified_context() if is_https else None
-            with urllib.request.urlopen(p_req, timeout=2.0, context=ctx) as p_res:
+            with safe_urlopen(p_req, 2.0, is_https) as p_res:
                 if p_res.status == 200:
                     vulnerabilities.append({
                         'id': f'vuln-exp-{probe.replace("/", "")}',
@@ -892,10 +1063,28 @@ class RestApiHandler(BaseHTTPRequestHandler):
         self.send_response_only(code, message)
         self.send_header("Date", self.date_time_string())
 
+    def _request_origin_allowed(self):
+        """Sem cabecalho Origin (curl, Nginx, server.ts) = ok. Com Origin, so a propria origem ou as listadas."""
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if not origin:
+            return True
+        if origin in ALLOWED_ORIGINS:
+            return True
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+        try:
+            return bool(host) and urllib.parse.urlparse(origin).netloc == host
+        except Exception:
+            return False
+
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/") if hasattr(self, "headers") and self.headers else ""
+        if origin and origin in ALLOWED_ORIGINS:
+            # CORS so para origens explicitamente autorizadas (antes era "*" para qualquer site)
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-NetSentry-Token")
+        self.send_header("Cache-Control", "no-store")
         # Cabeçalhos Defensivos de Segurança (CWE-1021, OWASP Top 10)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -904,8 +1093,31 @@ class RestApiHandler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def do_OPTIONS(self):
-        self.send_response(200)
+        self.send_response(204 if self._request_origin_allowed() else 403)
         self.end_headers()
+
+    def _json(self, code, data):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode("utf-8"))
+
+    def _guard(self):
+        """Autenticacao obrigatoria + bloqueio de requisicoes vindas de outros sites (CSRF)."""
+        if not API_TOKEN:
+            self._json(503, {"error": "API desativada: defina NETSENTRY_API_TOKEN no ambiente do daemon."})
+            return False
+        if not self._request_origin_allowed():
+            self._json(403, {"error": "Origem nao autorizada."})
+            return False
+        supplied = (self.headers.get("X-NetSentry-Token") or "").strip()
+        auth = (self.headers.get("Authorization") or "").strip()
+        if not supplied and auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")):
+            self._json(401, {"error": "Nao autorizado."})
+            return False
+        return True
 
     def _normalize_path(self):
         path = self.path.split("?")[0]
@@ -918,6 +1130,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
         return path
 
     def do_GET(self):
+        if not self._guard():
+            return
         clean_path = self._normalize_path()
 
         if clean_path == "/api/status":
@@ -1068,17 +1282,34 @@ class RestApiHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if not self._guard():
+            return
         clean_path = self._normalize_path()
-        content_len = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+        try:
+            content_len = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            content_len = -1
+        if content_len < 0 or content_len > MAX_BODY_BYTES:
+            self._json(413, {"error": "Corpo da requisicao invalido ou grande demais."})
+            return
+        if content_len > 0 and "application/json" not in (self.headers.get("Content-Type") or "").lower():
+            self._json(415, {"error": "Use Content-Type: application/json."})
+            return
+        body = self.rfile.read(content_len).decode("utf-8", errors="replace") if content_len > 0 else "{}"
         try:
             payload = json.loads(body)
         except Exception:
             payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
 
         if clean_path == "/api/mitigate":
-            cmd = payload.get("command", "")
-            if cmd and ("iptables" in cmd or "ip route" in cmd):
+            cmd = str(payload.get("command", "") or "")
+            steps = parse_mitigation_command(cmd)
+            if cmd and not steps:
+                self._json(400, {"success": False, "output": "[NetSentry] Comando de mitigacao recusado: use apenas iptables/ip6tables/ip route, sem ; | $ ` > < (encadeamento so com &&)."})
+                return
+            if steps:
                 # ANTI-AUTO-BLOQUEIO
                 is_self_block = any(hip in cmd for hip in LOCAL_HOST_IPS if hip and hip != "0.0.0.0")
                 if is_self_block:
@@ -1093,12 +1324,14 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
                 logging.info(f"Executando mitigacao no kernel Kali: {cmd}")
                 out = ""
-                try:
-                    res = subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- bash -c '{cmd}'", shell=True, capture_output=True, text=True, timeout=30)
-                    out = res.stdout or res.stderr
-                except Exception:
-                    res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
-                    out = res.stdout or res.stderr
+                for argv in steps:
+                    try:
+                        res = run_args(HOST_NS + argv, timeout=30)
+                    except Exception:
+                        res = run_args(argv, timeout=30)
+                    out += res.stdout or res.stderr or ""
+                    if res.returncode != 0:
+                        break  # mesma semantica do && original
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -1108,34 +1341,25 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 self.end_headers()
 
         elif clean_path == "/api/unblock":
-            target_ip = payload.get("ip", "192.168.0.156")
+            target_ip = str(payload.get("ip") or "192.168.0.156").strip()
+            if not is_valid_ip(target_ip):
+                self._json(400, {"success": False, "error": "IP invalido."})
+                return
             logging.info(f"🚨 Desbloqueio emergencial de host requisitado para: {target_ip}")
             PROTECTED_IPS.add(target_ip)
             LOCAL_HOST_IPS.add(target_ip)
 
             # 1. Purga TODAS as regras repetidas de IP (loop até zerar)
             for chain in ("INPUT", "FORWARD", "OUTPUT"):
-                for pattern in (f"-s {target_ip} -p tcp --syn -j DROP", f"-s {target_ip} -j DROP", f"-d {target_ip} -j DROP"):
-                    while True:
-                        r = subprocess.run(f"iptables -D {chain} {pattern} 2>/dev/null", shell=True)
-                        if r.returncode != 0:
-                            break
-                        try:
-                            subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- iptables -D {chain} {pattern} 2>/dev/null", shell=True)
-                        except Exception:
-                            pass
+                for spec in (["-s", target_ip, "-p", "tcp", "--syn", "-j", "DROP"], ["-s", target_ip, "-j", "DROP"], ["-d", target_ip, "-j", "DROP"]):
+                    iptables_delete_all(chain, spec)
 
             # 2. Purga TODAS as regras repetidas de MAC que afetaram o host ou roteador
             for bad_mac in list(PROTECTED_MACS) + ["a8:5e:45:1e:39:dd", "08:00:27:e9:6e:96"]:
+                if not is_valid_mac(bad_mac):
+                    continue
                 for chain in ("INPUT", "FORWARD"):
-                    while True:
-                        r = subprocess.run(f"iptables -D {chain} -m mac --mac-source {bad_mac} -j DROP 2>/dev/null", shell=True)
-                        if r.returncode != 0:
-                            break
-                        try:
-                            subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- iptables -D {chain} -m mac --mac-source {bad_mac} -j DROP 2>/dev/null", shell=True)
-                        except Exception:
-                            pass
+                    iptables_delete_all(chain, ["-m", "mac", "--mac-source", bad_mac, "-j", "DROP"])
 
             if conn:
                 try:
@@ -1154,7 +1378,10 @@ class RestApiHandler(BaseHTTPRequestHandler):
             }).encode("utf-8"))
 
         elif clean_path == "/api/exec":
-            cmd = payload.get("command", "")
+            cmd = str(payload.get("command", "") or "")
+            if len(cmd) > MAX_COMMAND_LEN:
+                self._json(413, {"success": False, "output": f"Comando maior que {MAX_COMMAND_LEN} caracteres."})
+                return
             if cmd:
                 logging.info(f"Executando comando no terminal do Kali: {cmd}")
                 out = ""
@@ -1179,7 +1406,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
 
                 if (not out.strip() or "[Erro" in out) and executed_via != "timeout":
                     try:
-                        res = subprocess.run(f"nsenter -t 1 -m -u -i -n -p -- bash -c '{run_cmd}'", shell=True, capture_output=True, text=True, timeout=60)
+                        # Lista de argumentos: o comando nao "escapa" das aspas como na versao anterior
+                        res = run_args(HOST_NS + ["bash", "-c", run_cmd], timeout=60)
                         if res.stdout or res.stderr:
                             out = res.stdout or res.stderr
                             executed_via = "nsenter-host"
@@ -1255,6 +1483,10 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": "URL do site alvo é obrigatória."}).encode("utf-8"))
                 return
+            check_url = target_url if target_url.startswith(("http://", "https://")) else "https://" + target_url
+            if is_blocked_scan_host(urllib.parse.urlparse(check_url).hostname):
+                self._json(400, {"error": "Alvo bloqueado: loopback, link-local (metadados da nuvem) e enderecos reservados nao podem ser escaneados. Ajuste WEB_SCAN_ALLOW_LOCAL se for intencional."})
+                return
             res = run_web_scan_py(target_url, severity_filter, scan_profile)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1296,8 +1528,15 @@ class RestApiHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": "IP, Usuário e Protocolo são obrigatórios."}).encode("utf-8"))
                 return
+            try:
+                port_in = int(c.get("targetPort", 0) or 0)
+            except (TypeError, ValueError):
+                port_in = -1
+            if not is_valid_ip(c.get("targetIp")) or not (0 <= port_in <= 65535):
+                self._json(400, {"error": "IP ou porta invalidos."})
+                return
             cid = c.get("id") or f"cred-{int(time.time()*1000)}"
-            port = int(c.get("targetPort", 0)) or (22 if c.get("protocol") == "ssh" else 161 if c.get("protocol") == "snmp_v2c" else 23 if c.get("protocol") == "telnet" else 443)
+            port = port_in or (22 if c.get("protocol") == "ssh" else 161 if c.get("protocol") == "snmp_v2c" else 23 if c.get("protocol") == "telnet" else 443)
             new_c = {
                 **c,
                 "id": cid,
@@ -1370,6 +1609,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_DELETE(self):
+        if not self._guard():
+            return
         clean_path = self._normalize_path()
         if clean_path.startswith("/api/network-audit/profile/"):
             pid = clean_path.split("/")[-1]
@@ -1392,11 +1633,24 @@ class RestApiHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 def start_api():
-    server = ThreadingHTTPServer(("0.0.0.0", API_PORT), RestApiHandler)
-    logging.info(f"API REST NetSentry pronta em http://0.0.0.0:{API_PORT}/api/status (Interface: {IFACE})")
+    if not API_TOKEN:
+        logging.error("NETSENTRY_API_TOKEN nao definido: a API vai recusar todas as requisicoes (503).")
+    server = ThreadingHTTPServer((API_BIND, API_PORT), RestApiHandler)
+    logging.info(f"API REST NetSentry pronta em http://{API_BIND}:{API_PORT}/api/status (Interface: {IFACE})")
     server.serve_forever()
 
-threading.Thread(target=start_api, daemon=True).start()
+def main():
+    if not DB_PASS:
+        logging.warning("DB_PASSWORD nao definido: a conexao com o PostgreSQL deve falhar.")
+    refresh_local_identities()
+    purge_all_drop_rules()
+    threading.Thread(target=init_db, daemon=True).start()
+    threading.Thread(target=pps_monitor, daemon=True).start()
+    threading.Thread(target=block_expiry_worker, daemon=True).start()
+    threading.Thread(target=start_api, daemon=True).start()
+    logging.info(f"NetSentry Sniffer Scapy capturando pacotes reais na interface {IFACE}...")
+    sniff(iface=IFACE, prn=process_packet, store=0)
 
-logging.info(f"NetSentry Sniffer Scapy capturando pacotes reais na interface {IFACE}...")
-sniff(iface=IFACE, prn=process_packet, store=0)
+
+if __name__ == "__main__":
+    main()
