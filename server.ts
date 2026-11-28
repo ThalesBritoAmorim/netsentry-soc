@@ -4,6 +4,8 @@ import { GoogleGenAI } from '@google/genai';
 import path from 'path';
 import tls from 'tls';
 import net from 'net';
+import crypto from 'crypto';
+import { lookup as dnsLookup } from 'dns/promises';
 
 const app = express();
 app.disable('x-powered-by');
@@ -37,7 +39,77 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: '64kb' }));
+
+// ------------------------------------------------------------------------------
+// Autenticacao (auditoria AppSec): HTTP Basic obrigatorio quando NETSENTRY_UI_PASSWORD
+// esta definido. Sem senha, o servidor so escuta em 127.0.0.1 (ver startServer).
+// ------------------------------------------------------------------------------
+const UI_USER = process.env.NETSENTRY_UI_USER || 'admin';
+const UI_PASSWORD = process.env.NETSENTRY_UI_PASSWORD || '';
+const API_TOKEN = process.env.NETSENTRY_API_TOKEN || '';
+
+function safeEqual(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+if (UI_PASSWORD) {
+  app.use((req, res, next) => {
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Basic ')) {
+      const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+      const sep = decoded.indexOf(':');
+      const user = sep >= 0 ? decoded.slice(0, sep) : '';
+      const pass = sep >= 0 ? decoded.slice(sep + 1) : '';
+      if (safeEqual(user, UI_USER) && safeEqual(pass, UI_PASSWORD)) {
+        return next();
+      }
+    }
+    res.setHeader('WWW-Authenticate', 'Basic realm="NetSentry SOC", charset="UTF-8"');
+    return res.status(401).send('Autenticacao necessaria');
+  });
+}
+
+// Bloqueia requisicoes de outros sites (CSRF) nas rotas de API
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && req.method !== 'GET') {
+    try {
+      if (new URL(origin).host !== req.headers.host) {
+        return res.status(403).json({ error: 'Origem nao autorizada.' });
+      }
+    } catch {
+      return res.status(403).json({ error: 'Origem invalida.' });
+    }
+  }
+  next();
+});
+
+// Protecao SSRF do Web Scanner: bloqueia loopback, link-local (metadados da nuvem) e reservados.
+// Redes privadas da LAN continuam permitidas, pois auditar a rede local e funcao do produto.
+function isBlockedAddress(addr: string): boolean {
+  const ip = addr.replace(/^::ffff:/i, '');
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 127 || a === 0 || (a === 169 && b === 254) || a >= 224;
+  }
+  const low = ip.toLowerCase();
+  return low === '::1' || low === '::' || low.startsWith('fe80') || low.startsWith('ff');
+}
+
+async function isBlockedScanHost(hostname: string): Promise<boolean> {
+  if (process.env.WEB_SCAN_ALLOW_LOCAL === 'true') return false;
+  const clean = hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(clean)) return isBlockedAddress(clean);
+  try {
+    const addrs = await dnsLookup(clean, { all: true });
+    return addrs.some((a) => isBlockedAddress(a.address));
+  } catch {
+    return false;
+  }
+}
 
 // Initialize Google GenAI client with official header
 const apiKey = process.env.GEMINI_API_KEY || '';
@@ -100,6 +172,7 @@ async function queryKaliAgent(endpoint: string, options?: RequestInit) {
       const timeout = setTimeout(() => controller.abort(), 600);
       const res = await fetch(`${host}${endpoint}`, {
         ...options,
+        headers: { ...(options?.headers as Record<string, string> | undefined), 'X-NetSentry-Token': API_TOKEN },
         signal: controller.signal,
       });
       clearTimeout(timeout);
@@ -446,7 +519,10 @@ app.post('/api/kali/mitigate', async (req, res) => {
 });
 
 app.post('/api/kali/unblock', async (req, res) => {
-  const ip = req.body?.ip || '192.168.0.156';
+  const ip = String(req.body?.ip || '192.168.0.156').trim();
+  if (!net.isIP(ip)) {
+    return res.status(400).json({ success: false, error: 'IP invalido.' });
+  }
 
   // 1. Send unblock request to Kali Scapy daemon agent
   const data = await queryKaliAgent('/api/unblock', {
@@ -521,7 +597,16 @@ app.post('/api/kali/command', async (req, res) => {
 app.post('/api/kali/config', (req, res) => {
   const { hostUrl } = req.body;
   if (hostUrl && typeof hostUrl === 'string') {
-    currentKaliAgentUrl = hostUrl.trim().replace(/\/$/, '');
+    let parsed: URL;
+    try {
+      parsed = new URL(hostUrl.trim());
+    } catch {
+      return res.status(400).json({ success: false, error: 'URL invalida.' });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return res.status(400).json({ success: false, error: 'Use http:// ou https://.' });
+    }
+    currentKaliAgentUrl = parsed.origin;
   }
   res.json({ success: true, currentKaliAgentUrl });
 });
@@ -796,6 +881,9 @@ app.post(['/api/web-scan', '/api/kali/web-scan'], async (req, res) => {
   } catch (err: any) {
     return res.status(400).json({ error: `URL inválida: ${err.message}` });
   }
+  if (await isBlockedScanHost(urlObj.hostname)) {
+    return res.status(400).json({ error: 'Alvo bloqueado: loopback, link-local (metadados da nuvem) e endereços reservados não podem ser escaneados.' });
+  }
 
   try {
     const isHttps = urlObj.protocol === 'https:';
@@ -958,7 +1046,7 @@ app.post(['/api/web-scan', '/api/kali/web-scan'], async (req, res) => {
         const probePaths = ['/.env', '/.git/HEAD', '/robots.txt', '/.well-known/security.txt'];
         for (const p of probePaths) {
           try {
-            const probeRes = await fetch(`${urlObj.origin}${p}`, { method: 'HEAD', signal: AbortSignal.timeout(2000) });
+            const probeRes = await fetch(`${urlObj.origin}${p}`, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(2000) });
             if (probeRes.status === 200) {
               if (p === '/.env' || p === '/.git/HEAD') {
                 vulnerabilities.push({
@@ -1651,8 +1739,16 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[NetSentry Kali SOC] Servidor ativo em http://0.0.0.0:${PORT}`);
+  // Sem senha definida, escuta so em 127.0.0.1 para nao expor o terminal root na rede.
+  const HOST = process.env.HOST || (UI_PASSWORD ? '0.0.0.0' : '127.0.0.1');
+  if (!UI_PASSWORD) {
+    console.warn('[NetSentry] NETSENTRY_UI_PASSWORD nao definido: servidor restrito a 127.0.0.1.');
+  }
+  if (!API_TOKEN) {
+    console.warn('[NetSentry] NETSENTRY_API_TOKEN nao definido: o daemon vai recusar as chamadas.');
+  }
+  app.listen(PORT, HOST, () => {
+    console.log(`[NetSentry Kali SOC] Servidor ativo em http://${HOST}:${PORT}`);
   });
 }
 

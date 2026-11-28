@@ -49,6 +49,10 @@ services:
       - DB_USER=netsentry_admin
       - DB_PASSWORD=SecOps_Kali_2026!Strong
       - AUTONOMOUS_MITIGATION=true
+      # API so em 127.0.0.1: apenas o Nginx local (web-ui) fala com o daemon
+      - API_BIND=${API_BIND:-127.0.0.1}
+      - NETSENTRY_API_TOKEN=${NETSENTRY_API_TOKEN:?Defina NETSENTRY_API_TOKEN no arquivo .env}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
     entrypoint:
       - /bin/bash
       - -c
@@ -71,6 +75,10 @@ services:
     container_name: netsentry-web
     restart: unless-stopped
     network_mode: host
+    environment:
+      - NETSENTRY_UI_USER=${NETSENTRY_UI_USER:-admin}
+      - NETSENTRY_UI_PASSWORD=${NETSENTRY_UI_PASSWORD:?Defina NETSENTRY_UI_PASSWORD no arquivo .env}
+      - NETSENTRY_API_TOKEN=${NETSENTRY_API_TOKEN:?Defina NETSENTRY_API_TOKEN no arquivo .env}
     ports:
       - "3000:3000"
     depends_on:
